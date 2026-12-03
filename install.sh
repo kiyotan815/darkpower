@@ -266,6 +266,12 @@ do
   echo_success "Installed $f"
 done
 
+# Claude Code ダッシュボード (cc-dash) と hooks
+echo ""
+echo "=== Setting up cc-dash ==="
+bash "$DOTPATH/scripts/install-cc-dash.sh"
+echo_success "Installed cc-dash"
+
 echo ""
 echo "======================================"
 echo_success "Setup completed!"

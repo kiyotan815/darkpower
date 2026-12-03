@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Claude Code の hook から呼ばれ、今いる tmux ペインに Claude の状態を書き込む。
+# 書いた値は cc-dash が読む。
+#
+#   cc-state start    SessionStart      待機にする
+#   cc-state prompt   UserPromptSubmit  作業中にし、プロンプトの先頭を保存する
+#   cc-state resume   PostToolUse       許可待ちだったら作業中に戻す
+#   cc-state waiting  Notification      許可待ちにする
+#   cc-state done     Stop              完了にする
+#   cc-state clear    SessionEnd        状態を消す
+#
+# hook の標準出力は Claude の文脈に入ることがあるので、何も出力しない。
+# tmux の外や tmux が無い環境では何もせず正常終了する。
+set -u
+
+readonly TASK_MAX_CHARS=80
+readonly OPTIONS="@cc_state @cc_task @cc_cwd @cc_since"
+# プロンプトを1行の表示用文字列にする:
+#   制御文字（端末のエスケープシーケンスを含む）を除く → 空白をまとめる
+#   → cc-dash の区切り文字 | を置き換える → 切り詰める
+#   → 末尾の ; を落とす（tmux は ; で終わる引数をコマンドの区切りと解釈する）
+readonly TASK_FILTER='
+.prompt // ""
+| gsub("[[:cntrl:]]+"; " ") | gsub("\\s+"; " ") | gsub("[|]"; "/")
+| sub("^[ -]+"; "") | .[0:'"$TASK_MAX_CHARS"'] | sub("[ ;]+$"; "")'
+
+has() { command -v "$1" >/dev/null 2>&1; }
+
+# set_options <name> <value> [<name> <value> ...]  1回の tmux 呼び出しでまとめて書く
+set_options() {
+  local args=()
+  while [ $# -ge 2 ]; do
+    [ ${#args[@]} -gt 0 ] && args+=(';')
+    args+=(set-option -p -t "$TMUX_PANE" "$1" "$2")
+    shift 2
+  done
+  tmux "${args[@]}" >/dev/null 2>&1 || true
+}
+
+unset_options() {
+  local args=() name
+  for name in $OPTIONS; do
+    [ ${#args[@]} -gt 0 ] && args+=(';')
+    args+=(set-option -p -u -t "$TMUX_PANE" "$name")
+  done
+  tmux "${args[@]}" >/dev/null 2>&1 || true
+}
+
+json_field() { # <json> <jq filter>
+  has jq || return 0
+  printf '%s' "$1" | jq -r "$2" 2>/dev/null || true
+}
+
+now() { date +%s; }
+
+notify() { # <message>
+  [ "${CC_DASH_NOTIFY:-1}" = "1" ] || return 0
+  has osascript || return 0
+  local title
+  title="Claude: $(tmux display-message -p -t "$TMUX_PANE" '#S:#I' 2>/dev/null)"
+  osascript -e 'on run argv' \
+    -e 'display notification (item 2 of argv) with title (item 1 of argv)' \
+    -e 'end run' "$title" "$1" >/dev/null 2>&1 &
+}
+
+on_start() {
+  local input source
+  input=$(cat)
+  source=$(json_field "$input" '.source // ""')
+  # compact は作業の途中で起きるので、状態を待機に戻さない
+  [ "$source" = "compact" ] && return 0
+  set_options @cc_state idle @cc_task "" @cc_cwd "$PWD" @cc_since "$(now)"
+}
+
+on_prompt() {
+  local input task cwd
+  input=$(cat)
+  task=$(json_field "$input" "$TASK_FILTER")
+  cwd=$(json_field "$input" '.cwd // ""')
+  set_options @cc_state working @cc_task "$task" @cc_cwd "${cwd:-$PWD}" @cc_since "$(now)"
+}
+
+on_resume() {
+  local current
+  current=$(tmux display-message -p -t "$TMUX_PANE" '#{@cc_state}' 2>/dev/null)
+  [ "$current" = "waiting" ] || return 0
+  set_options @cc_state working @cc_since "$(now)"
+}
+
+on_waiting() {
+  local input kind message
+  # jq が無いと放置通知と見分けられず、完了したタブまで許可待ちにしてしまう
+  has jq || return 0
+  input=$(cat)
+  kind=$(json_field "$input" '.notification_type // ""')
+  # 「入力を待っています」の放置通知は完了のままでよい
+  case "$kind" in
+    idle_prompt | auth_success) return 0 ;;
+  esac
+  message=$(json_field "$input" '.message // ""')
+  # notification_type が無い版でも、放置通知は文面で見分ける
+  case "$message" in
+    *"waiting for your input"*) return 0 ;;
+  esac
+  set_options @cc_state waiting @cc_since "$(now)"
+  notify "${message:-許可を待っています}"
+}
+
+main() {
+  [ -n "${TMUX_PANE:-}" ] || exit 0
+  has tmux || exit 0
+  case "${1:-}" in
+    start) on_start ;;
+    prompt) on_prompt ;;
+    resume) on_resume ;;
+    waiting) on_waiting ;;
+    done) set_options @cc_state done @cc_since "$(now)" ;;
+    clear) unset_options ;;
+  esac
+  exit 0
+}
+
+main "$@"
