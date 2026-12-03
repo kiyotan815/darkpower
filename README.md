@@ -20,7 +20,7 @@
 
 ```
 bash scripts/install-cc-dash.sh   # ~/.local/bin へのリンクと Claude Code の hooks 追記
-tmux source-file ~/.tmux.conf     # ステータスバー2段目を有効にする
+tmux source-file ~/.tmux.conf     # Claude のタブ名に会話の話題を出す
 cc-dash                           # 細い端末ウィンドウで開きっぱなしにする
 ```
 
