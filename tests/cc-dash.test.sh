@@ -180,6 +180,55 @@ assert_contains "status: 完了のタブ" "$out" "1✅"
 assert_not_contains "status: Claude のいないタブは出さない" "$out" "3"
 assert_not_contains "status: Claude が終了したペインは出さない" "$out" "5"
 
+# ------------------------------------------------------------ cc-dash --menu
+# 終わったタブ（許可待ち・完了）を tmux のメニューに並べ、選ぶとそのタブへ移動する
+
+long_topic=$(printf 'あ%.0s' $(seq 1 60))
+cat > "$TMUX_FIXTURE" <<EOF
+web|1|claude|%5|done|520|/x|t|claude|✳ 古く終わった
+api|2|claude|%3|working|988|/x|t|claude|✳ 作業中の件
+web|2|claude|%8|done|900|/x|t|claude|✳ 最近終わった #1
+api|1|claude|%1|waiting|820|/x|t|claude|✳ 許可待ちの件
+web|3|claude|%9|done|100|/x|t|claude|✳ $long_topic
+EOF
+
+reset_log
+CC_DASH_NOW=1000 "$CC_DASH" --menu >/dev/null 2>&1
+menu=$(grep 'display-menu' "$TMUX_LOG")
+assert_contains "menu: 許可待ちを先頭に出す" "$menu" "🔔 api:1 許可待ちの件  3m 1 switch-client -t %1"
+assert_contains "menu: 完了は最近終わった順" "$menu" "1m 2 switch-client -t %8"
+assert_contains "menu: 古い完了はその後" "$menu" "8m 3 switch-client -t %5"
+assert_not_contains "menu: 作業中のタブは出さない" "$menu" "%3"
+assert_contains "menu: # は tmux 用に ## にする" "$menu" "最近終わった ##1"
+assert_eq "menu: 長い話題は30文字で切る" "$(printf '%s' "$menu" | grep -o 'あ' | wc -l | tr -d ' ')" "30"
+
+# セッション名に | があると列がずれる。ペイン ID の列に入った文字列を tmux コマンドにしない
+printf 's|1|x|%%1 ; display-message INJECTED|done|900|/x|t|claude|title\n' > "$TMUX_FIXTURE"
+reset_log
+CC_DASH_NOW=1000 "$CC_DASH" --menu >/dev/null 2>&1
+assert_not_contains "menu: ペイン ID の形でない行は項目にしない" "$(log)" "INJECTED"
+
+: > "$TMUX_FIXTURE"
+for i in $(seq 1 20); do
+  printf 'web|%d|claude|%%%d|done|%d|/x|t|claude|topic\n' "$i" "$i" "$((900 + i))" >> "$TMUX_FIXTURE"
+done
+reset_log
+CC_DASH_NOW=1000 "$CC_DASH" --menu >/dev/null 2>&1
+assert_eq "menu: 項目は15件までにする（端末に収まらないと表示されない）" \
+  "$(grep 'display-menu' "$TMUX_LOG" | grep -o 'switch-client' | wc -l | tr -d ' ')" "15"
+
+printf 'web|1|claude|%%1|done|900|/x|t|claude|%s\n' "$(printf 'a%.0s' $(seq 1 100))" > "$TMUX_FIXTURE"
+reset_log
+CC_DASH_NOW=1000 "$CC_DASH" --menu >/dev/null 2>&1
+assert_eq "menu: 半角は60文字で切る（全角30文字と同じ幅）" \
+  "$(grep 'display-menu' "$TMUX_LOG" | grep -o 'a' | wc -l | tr -d ' ')" "62"
+
+printf 'api|2|claude|%%3|working|988|/x|t|claude|✳ 作業中の件\n' > "$TMUX_FIXTURE"
+reset_log
+"$CC_DASH" --menu >/dev/null 2>&1
+assert_not_contains "menu: 終わったタブが無ければメニューを出さない" "$(log)" "display-menu"
+assert_contains "menu: 終わったタブが無いことを知らせる" "$(log)" "display-message"
+
 printf 'a#b|1|claude|%%1|done|900|/nonexistent|\033[31mtask\007|claude|\033]52;c;QUJD\007title\302\2332J\n' > "$TMUX_FIXTURE"
 out=$(CC_DASH_NOW=1000 "$CC_DASH" --once 2>&1)
 assert_not_contains "dash: 端末に ESC を流さない" "$out" "$(printf '\033')"

@@ -26,6 +26,7 @@ cc-dash                           # 細い端末ウィンドウで開きっぱ�
 
 - `bin/cc-state`: Claude Code の hook から呼ばれ、tmux のペインに状態を書く
 - `bin/cc-dash`: 状態を読んで一覧する（`--once` で1回だけ、`--status` でステータスバー用の1行）
-- 必要なもの: `tmux` 3.0 以上、`jq`。`gh` があれば PR の行も出る
+- `prefix + g`: 終わったタブ（許可待ち・完了）のメニューを出し、数字キーか Enter でそのタブへ移動する
+- 必要なもの: `tmux` 3.2 以上、`jq`。`gh` があれば PR の行も出る
 - hooks は Claude Code を起動し直したセッションから効く
 - テスト: `bash tests/cc-dash.test.sh`
