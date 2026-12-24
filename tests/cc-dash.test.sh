@@ -101,6 +101,33 @@ reset_log
 "$CC_STATE" done </dev/null
 assert_contains "state done: 完了にする" "$(log)" "@cc_state done"
 
+# 最後の発言が質問か依頼で終わっていたら、完了ではなく返事待ちにする
+assert_done_state() { # name expected message
+  reset_log
+  jq -n --arg m "$3" '{last_assistant_message: $m}' | "$CC_STATE" done
+  assert_contains "state done: $1" "$(log)" "@cc_state $2 "
+}
+assert_done_state "質問で終わったら返事待ち" reply $'直しました。\n\nPR を作ってよいですか？'
+assert_done_state "半角の ? でも返事待ち" reply 'どちらで進めますか?'
+assert_done_state "質問の後に補足が続いても返事待ち" reply 'どちらから進めますか？ 両方まとめて進めることもできます。'
+assert_done_state "太字の質問も返事待ち" reply '**この案で進めてよいですか?**'
+assert_done_state "依頼で終わったら返事待ち" reply $'終わりました。\n\n- PR #11 をマージしてください。'
+assert_done_state "お願いしますも返事待ち" reply 'レビューとマージをお願いします。'
+assert_done_state "報告だけなら完了" done $'直しました。\n\nテストは全部通っています。'
+assert_done_state "任意の案内は完了のまま" done $'直しました。\n気になる箇所があれば教えてください。\n必要なら言ってください。'
+assert_done_state "注意書きは完了のまま" done '本番の鍵は貼らないでください。'
+assert_done_state "同じ行に任意の案内があっても依頼を拾う" reply 'PR をマージしてください。困ったら言ってください。'
+assert_done_state "URL の ? は質問とみなさない" done '一覧は https://example.com/list?page=2 にあります。'
+assert_done_state "コードの中は見ない" done $'直しました。\n```\nread -p "続けますか?"\n```'
+assert_done_state "インラインコードと引用は見ない" done $'`a ? b : c` を直しました。\n> 進めますか？\n「いいですか？」という文言です。'
+assert_done_state "表の中は見ない" done $'結果です。\n| 項目 | 済み？ |\n|---|---|\n| A | はい |'
+assert_done_state "前のほうの質問は見ない" done $'なぜ落ちたのか？\n1行目\n2行目\n3行目\n4行目\n5行目'
+assert_done_state "空の発言は完了" done ''
+
+reset_log
+printf '%s' 'not json' | "$CC_STATE" done
+assert_contains "state done: 入力が JSON でなくても完了にする" "$(log)" "@cc_state done"
+
 reset_log
 printf '%s' '{"notification_type":"permission_prompt","message":"Claude needs your permission"}' | "$CC_STATE" waiting
 assert_contains "state waiting: 許可待ちにする" "$(log)" "@cc_state waiting"
@@ -162,16 +189,62 @@ assert_contains "dash: 記号なしの話題もそのまま出す" "$out" "   Ne
 assert_contains "dash: 作業中（秒）" "$out" " 2:claude  ⏳ 作業中 12s"
 assert_contains "dash: Claude のいないタブも出す" "$out" " 3:zsh"
 assert_contains "dash: 完了（分）" "$out" " 1:claude  ✅ 完了 8m"
-assert_contains "dash: 件数の要約" "$out" "🔔1 ✅1 ⏳1"
+assert_contains "dash: 件数の要約" "$out" "🔔1 💬0 ✅1 ⏳1"
 assert_eq "dash: セッション見出しは1回ずつ" "$(printf '%s\n' "$out" | grep -c -x -e 'api' -e 'web')" "2"
 assert_eq "dash: Claude のいるタブで他ペインは出さない" "$(printf '%s\n' "$out" | grep -c '1:claude')" "2"
 
 out=$(CC_DASH_NOW=8000 "$CC_DASH" --once 2>&1)
 assert_contains "dash: 1時間以上は h と m" "$out" "✅ 完了 2h4m"
+assert_not_contains "dash: 24時間たっていなければ放置の欄を出さない" "$out" "放置"
+
+# 放置: 24時間以上動いていないものを、古い順に一番上へまとめる
+cat > "$TMUX_FIXTURE" <<'EOF'
+api|1|claude|%1|reply|913600|/nonexistent/api|どうする|claude|✳ 返事を待っている件
+api|1|zsh|%2|||||zsh|me@host:~/api
+api|2|claude|%3|done|999000|/nonexistent/api|t|claude|✳ さっき終わった件
+api|3|claude|%4|working|100000|/nonexistent/api|t|claude|✳ 長く動いている件
+web|1|claude|%5|done|460000|/nonexistent/web|t|claude|✳ 忘れていた件
+web|2|claude|%6|idle|913601|/nonexistent/web||claude|✳ 起動しただけの件
+web|3|claude|%7|done||/nonexistent/web|t|claude|✳ 時刻の無い件
+EOF
+
+out=$(CC_DASH_NOW=1000000 "$CC_DASH" --once 2>&1)
+stale=$(printf '%s\n' "$out" | sed -n '/放置/,/^$/p')
+rest=$(printf '%s\n' "$out" | sed '/放置/,/^$/d')
+assert_contains "stale: 見出しに時間と件数を出す" "$stale" "放置（24時間以上）2件"
+assert_eq "stale: 要約のすぐ下に出す" "$(printf '%s\n' "$out" | sed -n '3p' | grep -c '放置')" "1"
+assert_contains "stale: 場所・状態・日数を出す" "$stale" " web 1:claude  ✅ 完了 6d6h"
+assert_contains "stale: 返事待ちも出す（ちょうど24時間）" "$stale" " api 1:claude  💬 返事待ち 1d0h"
+assert_contains "stale: 話題も出す" "$stale" "   忘れていた件"
+assert_eq "stale: 古い順に並べる" "$(printf '%s\n' "$stale" | grep -oE '(web|api) [0-9]' | tr '\n' ' ')" "web 1 api 1 "
+assert_not_contains "stale: 下の一覧には重ねて出さない" "$rest" "忘れていた件"
+assert_not_contains "stale: 上に移したタブの他ペインも出さない" "$rest" "1:zsh"
+assert_contains "stale: 24時間未満は下の一覧に出す" "$rest" "さっき終わった件"
+assert_contains "stale: 作業中は何時間でも放置にしない" "$rest" "長く動いている件"
+assert_contains "stale: 24時間に1秒足りなければ下の一覧" "$rest" "起動しただけの件"
+assert_contains "stale: 時刻が無ければ下の一覧" "$rest" "時刻の無い件"
+assert_contains "dash: 要約に返事待ちを数える" "$out" "🔔0 💬1 ✅3 ⏳1"
+
+out=$(CC_DASH_STALE_HOURS=200 CC_DASH_NOW=1000000 "$CC_DASH" --once 2>&1)
+assert_not_contains "stale: 時間は環境変数で変えられる" "$out" "放置"
+out=$(CC_DASH_STALE_HOURS=08 CC_DASH_NOW=1000000 "$CC_DASH" --once 2>&1)
+assert_contains "stale: 0 で始まる時間も10進数で扱う" "$out" "放置（8時間以上）3件"
+out=$(CC_DASH_STALE_HOURS=abc CC_DASH_NOW=1000000 "$CC_DASH" --once 2>&1)
+assert_contains "stale: 時間が数値でなければ既定の24時間" "$out" "放置（24時間以上）2件"
+
+out=$("$CC_DASH" --status 2>&1)
+assert_contains "status: 返事待ちのタブ" "$out" "1💬"
 
 out=$(TMUX_FAIL=1 "$CC_DASH" --once 2>&1)
 assert_contains "dash: tmux サーバーが無いとき" "$out" "tmux"
 
+cat > "$TMUX_FIXTURE" <<'EOF'
+api|1|2.1.332|%1|waiting|820|/nonexistent/api|それでお願い|2.1.332|✳ 認証ミドルウェアのテスト追加
+api|2|claude|%3|working|988|/nonexistent/api|N+1クエリの調査|2.1.330|⠐ N+1クエリの調査
+api|3|zsh|%4|||||zsh|me@host:~/api
+api|5|zsh|%7|done|100|/nonexistent/api|終了済みの会話|zsh|me@host:~/api
+web|1|claude|%5|done|520|/nonexistent/web|LPの文言修正|claude|Next.js RCE脆弱性対応
+EOF
 out=$("$CC_DASH" --status 2>&1)
 assert_contains "status: セッション名" "$out" "api"
 assert_contains "status: 許可待ちのタブ" "$out" "1🔔"
@@ -201,6 +274,29 @@ assert_contains "menu: 古い完了はその後" "$menu" "8m 3 switch-client -t 
 assert_not_contains "menu: 作業中のタブは出さない" "$menu" "%3"
 assert_contains "menu: # は tmux 用に ## にする" "$menu" "最近終わった ##1"
 assert_eq "menu: 長い話題は30文字で切る" "$(printf '%s' "$menu" | grep -o 'あ' | wc -l | tr -d ' ')" "30"
+
+# 返事待ちは許可待ちの次。忘れているものから気づけるよう古い順に並べる
+cat > "$TMUX_FIXTURE" <<'EOF'
+web|1|claude|%5|done|990|/x|t|claude|✳ 終わった件
+web|2|claude|%8|reply|900|/x|t|claude|✳ 新しい返事待ち
+api|1|claude|%1|waiting|820|/x|t|claude|✳ 許可待ちの件
+web|3|claude|%9|reply|100|/x|t|claude|✳ 古い返事待ち
+EOF
+reset_log
+CC_DASH_NOW=1000 "$CC_DASH" --menu >/dev/null 2>&1
+menu=$(grep 'display-menu' "$TMUX_LOG")
+assert_eq "menu: 許可待ち → 返事待ち（古い順）→ 完了" \
+  "$(printf '%s' "$menu" | grep -oE 'switch-client -t %[0-9]+' | grep -oE '%[0-9]+' | tr '\n' ' ')" "%1 %9 %8 %5 "
+assert_contains "menu: 返事待ちの印を付ける" "$menu" "💬 web:3 古い返事待ち"
+
+# 項目数の上限で返事待ちが押し出されない
+{
+  for i in $(seq 1 20); do printf 'web|%d|claude|%%%d|done|%d|/x|t|claude|topic\n' "$i" "$i" "$((900 + i))"; done
+  printf 'old|1|claude|%%99|reply|1|/x|t|claude|topic\n'
+} > "$TMUX_FIXTURE"
+reset_log
+CC_DASH_NOW=1000 "$CC_DASH" --menu >/dev/null 2>&1
+assert_contains "menu: 完了が多くても古い返事待ちは残る" "$(log)" "switch-client -t %99"
 
 # セッション名に | があると列がずれる。ペイン ID の列に入った文字列を tmux コマンドにしない
 printf 's|1|x|%%1 ; display-message INJECTED|done|900|/x|t|claude|title\n' > "$TMUX_FIXTURE"
