@@ -6,7 +6,7 @@
 #   cc-state prompt   UserPromptSubmit  作業中にし、プロンプトの先頭を保存する
 #   cc-state resume   PostToolUse       許可待ちだったら作業中に戻す
 #   cc-state waiting  Notification      許可待ちにする
-#   cc-state done     Stop              完了にする
+#   cc-state done     Stop              完了にする。質問や依頼で終わっていたら返事待ちにする
 #   cc-state clear    SessionEnd        状態を消す
 #
 # hook の標準出力は Claude の文脈に入ることがあるので、何も出力しない。
@@ -23,6 +23,23 @@ readonly TASK_FILTER='
 .prompt // ""
 | gsub("[[:cntrl:]]+"; " ") | gsub("\\s+"; " ") | gsub("[|]"; "/")
 | sub("^[ -]+"; "") | .[0:'"$TASK_MAX_CHARS"'] | sub("[ ;]+$"; "")'
+
+# 最後の発言が質問か依頼で終わっていれば reply、それ以外は done を返す。文面での推定なので外れることもある。
+#   見る範囲: 最後の5行。コード・「」の引用・引用行・表は、Claude 自身の問いかけではないので除く
+#   質問: ？ か ?。半角は URL の ?page=2 などを除く
+#   依頼: 「ください」「お願いします」を含む文。「必要なら言ってください」のような任意の案内や注意書きは除く
+#   正規表現の置換は長い文で極端に遅くなるので、先に末尾だけに絞る
+readonly DONE_STATE_FILTER='
+def closing_lines:
+  .[-20000:] | gsub("```[\\s\\S]*?(```|$)"; "") | gsub("`[^`\n]*`"; "") | gsub("「[^」\n]*」"; "")
+  | split("\n") | map(select(test("\\S") and (test("^\\s*[|>]") | not))) | .[-5:];
+def is_question: test("？|\\?(?![A-Za-z0-9=&/_%-])");
+def is_request:
+  gsub("問題(が|は)?なければ"; "")
+  | test("ください|下さい|お願いします|お願いいたします")
+  and (test("なら|れば|たら|場合|とき|必要に応じて|言ってください|声をかけて|いつでも|注意|気をつけて|ないでください") | not);
+(.last_assistant_message // "") | closing_lines
+| if any(.[]; is_question or any(split("。")[]; is_request)) then "reply" else "done" end'
 
 has() { command -v "$1" >/dev/null 2>&1; }
 
@@ -106,6 +123,13 @@ on_waiting() {
   notify "${message:-許可を待っています}"
 }
 
+on_done() {
+  local state
+  state=$(json_field "$(cat)" "$DONE_STATE_FILTER")
+  # jq が無い・入力を読めないときは完了として扱う
+  set_options @cc_state "${state:-done}" @cc_since "$(now)"
+}
+
 main() {
   [ -n "${TMUX_PANE:-}" ] || exit 0
   has tmux || exit 0
@@ -114,7 +138,7 @@ main() {
     prompt) on_prompt ;;
     resume) on_resume ;;
     waiting) on_waiting ;;
-    done) set_options @cc_state done @cc_since "$(now)" ;;
+    done) on_done ;;
     clear) unset_options ;;
   esac
   exit 0

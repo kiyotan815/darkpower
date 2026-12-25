@@ -4,11 +4,14 @@
 #   cc-dash           2秒ごとに描き直す（細い端末ウィンドウに置きっぱなしにする用）
 #   cc-dash --once    1回だけ描く
 #   cc-dash --status  tmux のステータスバー用に1行で出す
-#   cc-dash --menu    終わったタブ（許可待ち・完了）を tmux のメニューに出し、選んだタブへ移動する
+#   cc-dash --menu    終わったタブ（許可待ち・返事待ち・完了）を tmux のメニューに出し、選んだタブへ移動する
+#
+# 長く動いていないタブは「放置」として一番上にまとめる。
 #
 # 環境変数:
 #   CC_DASH_INTERVAL  描き直す間隔（秒、既定 2）
 #   CC_DASH_PR_TTL    PR 情報を取り直す間隔（秒、既定 120）
+#   CC_DASH_STALE_HOURS  放置とみなすまでの時間（既定 24）
 #   NO_COLOR          設定すると色を付けない
 set -u
 
@@ -19,6 +22,7 @@ readonly TITLE_GLYPH=$'^(\xe2[\x9c-\x9e\xa0-\xa3][\x80-\xbf]|\xc2\xb7|[*]) '
 # メニューは端末に収まらないと表示されないので、話題の幅と件数を抑える
 readonly MENU_TOPIC_WIDTH=60 # 桁数。全角は2桁と数える
 readonly MENU_MAX_ITEMS=15
+readonly STALE_HOURS_DEFAULT=24
 readonly PR_LOCK_MAX_AGE=120 # これより古いロックは、取得が途中で死んだものとして捨てる
 
 # 正の整数でなければ既定値を返す（環境変数の不正値でループが空回りしないように）
@@ -29,8 +33,17 @@ positive_int_or() { # <value> <default>
   esac
 }
 
+# 放置とみなす時間。0 や桁あふれで全部が放置にならないよう、おかしな値は既定に戻す
+stale_hours() { # <value>
+  local hours
+  hours=$(positive_int_or "$1" "$STALE_HOURS_DEFAULT")
+  [ ${#hours} -le 5 ] && [ $((10#$hours)) -gt 0 ] || hours=$STALE_HOURS_DEFAULT
+  printf '%d' $((10#$hours))
+}
+
 readonly INTERVAL="$(positive_int_or "${CC_DASH_INTERVAL:-}" 2)"
 readonly PR_TTL="$(positive_int_or "${CC_DASH_PR_TTL:-}" 120)"
+readonly STALE_HOURS="$(stale_hours "${CC_DASH_STALE_HOURS:-}")"
 readonly CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/cc-dash"
 readonly NL='
 '
@@ -54,10 +67,10 @@ elif .state == "MERGED" then ["#\(.number)", $branch, "merged"]
 else [] end
 | map(select(. != "")) | join(" ")'
 
-BOLD="" DIM="" RED="" GREEN="" YELLOW="" RESET=""
+BOLD="" DIM="" RED="" GREEN="" YELLOW="" CYAN="" RESET=""
 
 use_color() {
-  BOLD=$'\033[1m' DIM=$'\033[2m' RED=$'\033[1;31m' GREEN=$'\033[32m' YELLOW=$'\033[33m' RESET=$'\033[0m'
+  BOLD=$'\033[1m' DIM=$'\033[2m' RED=$'\033[1;31m' GREEN=$'\033[32m' YELLOW=$'\033[33m' CYAN=$'\033[1;36m' RESET=$'\033[0m'
 }
 
 has() { command -v "$1" >/dev/null 2>&1; }
@@ -91,6 +104,7 @@ is_claude() {
 state_label() {
   case "$1" in
     waiting) printf '%s' "${RED}🔔 許可待ち${RESET}" ;;
+    reply) printf '%s' "${CYAN}💬 返事待ち${RESET}" ;;
     done) printf '%s' "${GREEN}✅ 完了${RESET}" ;;
     working) printf '%s' "${YELLOW}⏳ 作業中${RESET}" ;;
     *) printf '%s' "${DIM}💤 待機${RESET}" ;;
@@ -105,8 +119,10 @@ elapsed() { # <now> <since>
     printf '%ds' "$sec"
   elif [ "$sec" -lt 3600 ]; then
     printf '%dm' $((sec / 60))
-  else
+  elif [ "$sec" -lt 86400 ]; then
     printf '%dh%dm' $((sec / 3600)) $((sec % 3600 / 60))
+  else
+    printf '%dd%dh' $((sec / 86400)) $((sec % 86400 / 3600))
   fi
 }
 
@@ -174,9 +190,10 @@ pr_summary() { # <cwd>
 summary_line() { # <panes>
   printf '%s\n' "$1" | awk -F'|' '
     $5 == "waiting" { waiting++ }
+    $5 == "reply" { reply++ }
     $5 == "done" { finished++ }
     $5 == "working" { working++ }
-    END { printf "🔔%d ✅%d ⏳%d", waiting, finished, working }'
+    END { printf "🔔%d 💬%d ✅%d ⏳%d", waiting, reply, finished, working }'
 }
 
 render_pane() { # <now> <widx> <name> <state> <since> <cwd> <task> <topic>
@@ -191,39 +208,70 @@ render_pane() { # <now> <widx> <name> <state> <since> <cwd> <task> <topic>
   return 0
 }
 
+# 放置（作業中以外のまま STALE_HOURS 以上たったペイン）か、それ以外だけを出す
+select_panes() { # <panes> <now> <stale|fresh>
+  printf '%s\n' "$1" | LC_ALL=C awk -F'|' -v now="$2" -v limit="$((STALE_HOURS * 3600))" -v want="$3" '
+    {
+      stale = $5 ~ /^(waiting|reply|done|idle)$/ && $6 ~ /^[0-9]+$/ && now - $6 >= limit
+      if ((want == "stale") == stale) print
+    }'
+}
+
+# 放置を古い順に並べる。多いと今の許可待ちが画面の下に押し出されるので、1件1行にし、下の一覧には重ねて出さない
+render_stale() { # <now> <放置のペイン>
+  [ -n "$2" ] || return 0
+  printf '\n%s\n' "${BOLD}${RED}⏰ 放置（${STALE_HOURS}時間以上）$(printf '%s\n' "$2" | wc -l | tr -d ' ')件${RESET}"
+  local session widx _wname _pane state since cwd task _cmd title pr
+  while IFS='|' read -r session widx _wname _pane state since cwd task _cmd title; do
+    pr=$(pr_summary "$cwd")
+    printf ' %s:%s  %s %s  %s%s\n' "$session" "$widx" "$(state_label "$state")" \
+      "$(elapsed "$1" "$since")" "${title:-$task}" "${pr:+  ${DIM}${pr}${RESET}}"
+  done <<PANES
+$(printf '%s\n' "$2" | LC_ALL=C sort -t'|' -k6,6n)
+PANES
+}
+
 render() {
-  local panes now claude_windows
+  local panes now
   if ! panes=$(list_panes); then
     printf '%s\n' "tmux サーバーが見つかりません"
     return 0
   fi
   now="${CC_DASH_NOW:-$(date +%s)}"
-  # Claude が動いているタブ。そのタブでは Claude 以外のペインを省く
-  claude_windows=$(printf '%s\n' "$panes" \
-    | awk -F'|' '$5 != "" || $9 ~ /^(claude|[0-9]+\.[0-9]+\.[0-9]+)$/ { print $1 "|" $2 }' | sort -u)
-
   printf '%s  %s\n' "$(summary_line "$panes")" "${DIM}$(date +%H:%M)${RESET}"
+  render_stale "$now" "$(select_panes "$panes" "$now" stale)"
+  render_sessions "$now" "$panes" "$(select_panes "$panes" "$now" fresh)"
+}
+
+render_sessions() { # <now> <全ペイン> <出すペイン>
+  local now="$1" claude_windows
+  # Claude が動いているタブ。そのタブでは Claude 以外のペインを省く
+  claude_windows=$(printf '%s\n' "$2" \
+    | awk -F'|' '$5 != "" || $9 ~ /^(claude|[0-9]+\.[0-9]+\.[0-9]+)$/ { print $1 "|" $2 }' | sort -u)
 
   local session widx wname _pane state since cwd task cmd title
   local prev_session="" prev_plain="" window
   while IFS='|' read -r session widx wname _pane state since cwd task cmd title; do
     [ -n "$session" ] || continue
+    window="$session|$widx"
+    if [ -z "$state" ] && ! is_claude "$cmd"; then
+      case "$NL$claude_windows$NL" in *"$NL$window$NL"*) continue ;; esac
+      [ "$window" = "$prev_plain" ] && continue
+      prev_plain="$window"
+    fi
+    # 見出しは、出す行が決まってから出す（全部が放置に移ったセッションの見出しだけを残さない）
     if [ "$session" != "$prev_session" ]; then
       printf '\n%s\n' "${BOLD}${session}${RESET}"
       prev_session="$session"
     fi
-    window="$session|$widx"
-    if [ -n "$state" ] || is_claude "$cmd"; then
-      is_claude "$wname" && wname="claude"
-      render_pane "$now" "$widx" "$wname" "$state" "$since" "$cwd" "$task" "$title"
+    if [ "$window" = "$prev_plain" ]; then
+      printf ' %s\n' "${DIM}${widx}:${wname}${RESET}"
       continue
     fi
-    case "$NL$claude_windows$NL" in *"$NL$window$NL"*) continue ;; esac
-    [ "$window" = "$prev_plain" ] && continue
-    prev_plain="$window"
-    printf ' %s\n' "${DIM}${widx}:${wname}${RESET}"
+    is_claude "$wname" && wname="claude"
+    render_pane "$now" "$widx" "$wname" "$state" "$since" "$cwd" "$task" "$title"
   done <<PANES
-$panes
+$3
 PANES
 }
 
@@ -234,6 +282,7 @@ render_status() {
   printf '%s\n' "$panes" | awk -F'|' '
     function icon(state) {
       if (state == "waiting") return "#[fg=red,bold]" $2 "🔔#[default]"
+      if (state == "reply") return $2 "💬"
       if (state == "done") return $2 "✅"
       if (state == "working") return $2 "⏳"
       return $2 "💤"
@@ -252,7 +301,8 @@ render_status() {
     END { if (current != "") printf "\n" }'
 }
 
-# 終わったタブの一覧を「順位|時刻|ペイン|状態|場所|話題」で出す。許可待ちが先、完了は新しい順。
+# 終わったタブの一覧を「順位|並び順|時刻|ペイン|状態|場所|話題」で出す。
+# 許可待ち → 返事待ち → 完了の順。返事待ちは忘れているものに気づけるよう古い順、ほかは新しい順。
 # 幅の切り詰めはロケールに依存しないよう、UTF-8 の先頭バイトを見て行う（3バイト以上の文字は2桁）
 menu_items() { # <panes>
   printf '%s\n' "$1" | LC_ALL=C awk -F'|' -v max="$MENU_TOPIC_WIDTH" '
@@ -269,7 +319,8 @@ menu_items() { # <panes>
       return out
     }
     # ペイン ID は選択時に tmux コマンドの一部になる。名前の | で列がずれた行を通さない
-    ($5 == "waiting" || $5 == "done") && $4 ~ /^%[0-9]+$/ {
+    BEGIN { rank["waiting"] = 0; rank["reply"] = 1; rank["done"] = 2 }
+    ($5 in rank) && $4 ~ /^%[0-9]+$/ {
       title = $10
       for (i = 11; i <= NF; i++) title = title "|" $i
       where = $1 ":" $2
@@ -277,8 +328,12 @@ menu_items() { # <panes>
       # メニューの項目名は tmux の書式として解釈されるので # を重ねる
       gsub(/#/, "##", where)
       gsub(/#/, "##", topic)
-      print ($5 == "waiting" ? 0 : 1) "|" ($6 + 0) "|" $4 "|" $5 "|" where "|" topic
-    }' | LC_ALL=C sort -t'|' -k1,1n -k2,2nr | head -n "$MENU_MAX_ITEMS"
+      # 時刻が無いものは、その状態の中で最後に並べる
+      since = ($6 ~ /^[0-9]+$/) ? $6 : ""
+      if (since == "") order = 9999999999
+      else order = ($5 == "reply") ? since : -since
+      print rank[$5] "|" order "|" since "|" $4 "|" $5 "|" where "|" topic
+    }' | LC_ALL=C sort -t'|' -k1,1n -k2,2n | head -n "$MENU_MAX_ITEMS"
 }
 
 show_menu() {
@@ -291,13 +346,16 @@ show_menu() {
     return 0
   fi
 
-  local args=() count=0 key icon _rank since pane state where topic
-  while IFS='|' read -r _rank since pane state where topic; do
+  local args=() count=0 key icon _rank _order since pane state where topic
+  while IFS='|' read -r _rank _order since pane state where topic; do
     count=$((count + 1))
     key=""
     [ "$count" -le 9 ] && key="$count" # 1〜9 は数字キーで選べる
-    icon="✅"
-    [ "$state" = "waiting" ] && icon="🔔"
+    case "$state" in
+      waiting) icon="🔔" ;;
+      reply) icon="💬" ;;
+      *) icon="✅" ;;
+    esac
     args+=("$icon $where $topic  $(elapsed "$now" "$since")" "$key" "switch-client -t $pane")
   done <<ITEMS
 $items
@@ -335,7 +393,8 @@ main() {
       run_loop
       ;;
     *)
-      sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+      # 先頭のコメントをそのまま使い方として出す
+      awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "$0"
       ;;
   esac
 }

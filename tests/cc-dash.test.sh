@@ -122,7 +122,27 @@ assert_done_state "コードの中は見ない" done $'直しました。\n```\n
 assert_done_state "インラインコードと引用は見ない" done $'`a ? b : c` を直しました。\n> 進めますか？\n「いいですか？」という文言です。'
 assert_done_state "表の中は見ない" done $'結果です。\n| 項目 | 済み？ |\n|---|---|\n| A | はい |'
 assert_done_state "前のほうの質問は見ない" done $'なぜ落ちたのか？\n1行目\n2行目\n3行目\n4行目\n5行目'
+assert_done_state "全角の ？ は直後が英数字でも質問とみなす" reply 'どちらにしますか？B案を推奨します。'
+assert_done_state "「問題なければ」付きの依頼は返事待ち" reply '問題なければマージしてください。'
 assert_done_state "空の発言は完了" done ''
+
+# 非常に長い発言でも hook を待たせない（末尾だけを見る）
+reset_log
+started=$(date +%s)
+{ printf '{"last_assistant_message":"'; yes '`a`「b」' | head -n 60000 | tr '\n' ' '; printf '進めますか？"}'; } | "$CC_STATE" done
+assert_contains "state done: 長い発言でも末尾の質問を拾う" "$(log)" "@cc_state reply "
+assert_eq "state done: 長い発言でも数秒で終わる" "$([ $(($(date +%s) - started)) -le 3 ] && echo yes)" "yes"
+
+# jq が無い環境でも hook として壊れない
+NOJQ="$WORK/nojq"
+mkdir -p "$NOJQ"
+ln -s "$FAKE_BIN/tmux" "$NOJQ/tmux"
+for c in cat date; do ln -s "$(command -v "$c")" "$NOJQ/$c"; done
+reset_log
+out=$(printf '%s' '{"last_assistant_message":"進めますか？"}' | PATH="$NOJQ" /bin/bash "$CC_STATE" done 2>&1)
+assert_eq "state done: jq が無くても正常終了する" "$?" "0"
+assert_eq "state done: 標準出力は空" "$out" ""
+assert_contains "state done: jq が無ければ完了にする" "$(log)" "@cc_state done"
 
 reset_log
 printf '%s' 'not json' | "$CC_STATE" done
@@ -213,10 +233,10 @@ stale=$(printf '%s\n' "$out" | sed -n '/放置/,/^$/p')
 rest=$(printf '%s\n' "$out" | sed '/放置/,/^$/d')
 assert_contains "stale: 見出しに時間と件数を出す" "$stale" "放置（24時間以上）2件"
 assert_eq "stale: 要約のすぐ下に出す" "$(printf '%s\n' "$out" | sed -n '3p' | grep -c '放置')" "1"
-assert_contains "stale: 場所・状態・日数を出す" "$stale" " web 1:claude  ✅ 完了 6d6h"
-assert_contains "stale: 返事待ちも出す（ちょうど24時間）" "$stale" " api 1:claude  💬 返事待ち 1d0h"
-assert_contains "stale: 話題も出す" "$stale" "   忘れていた件"
-assert_eq "stale: 古い順に並べる" "$(printf '%s\n' "$stale" | grep -oE '(web|api) [0-9]' | tr '\n' ' ')" "web 1 api 1 "
+assert_contains "stale: 場所・状態・日数を出す" "$stale" " web:1  ✅ 完了 6d6h  忘れていた件"
+assert_contains "stale: 返事待ちも出す（ちょうど24時間）" "$stale" " api:1  💬 返事待ち 1d0h  返事を待っている件"
+assert_eq "stale: 今の許可待ちを押し出さないよう1件1行にする" "$(printf '%s\n' "$stale" | grep -c .)" "3"
+assert_eq "stale: 古い順に並べる" "$(printf '%s\n' "$stale" | grep -oE '(web|api):[0-9]' | tr '\n' ' ')" "web:1 api:1 "
 assert_not_contains "stale: 下の一覧には重ねて出さない" "$rest" "忘れていた件"
 assert_not_contains "stale: 上に移したタブの他ペインも出さない" "$rest" "1:zsh"
 assert_contains "stale: 24時間未満は下の一覧に出す" "$rest" "さっき終わった件"
@@ -232,8 +252,26 @@ assert_contains "stale: 0 で始まる時間も10進数で扱う" "$out" "放置
 out=$(CC_DASH_STALE_HOURS=abc CC_DASH_NOW=1000000 "$CC_DASH" --once 2>&1)
 assert_contains "stale: 時間が数値でなければ既定の24時間" "$out" "放置（24時間以上）2件"
 
+for hours in 00 99999999999999999999; do
+  out=$(CC_DASH_STALE_HOURS=$hours CC_DASH_NOW=1000000 "$CC_DASH" --once 2>&1)
+  assert_contains "stale: 極端な時間（${hours}）は既定の24時間" "$out" "放置（24時間以上）2件"
+done
+
 out=$("$CC_DASH" --status 2>&1)
 assert_contains "status: 返事待ちのタブ" "$out" "1💬"
+
+out=$("$CC_DASH" --help 2>&1)
+assert_contains "help: 環境変数を最後まで出す" "$out" "NO_COLOR"
+assert_contains "help: 放置の時間も載せる" "$out" "CC_DASH_STALE_HOURS"
+assert_not_contains "help: コードは出さない" "$out" "set -u"
+
+# 放置に移して何も残らないセッションは、見出しも出さない
+cat > "$TMUX_FIXTURE" <<'EOF'
+solo|1|claude|%1|done|100|/nonexistent|t|claude|✳ 忘れていた件
+solo|1|zsh|%2|||||zsh|me@host:~
+EOF
+out=$(CC_DASH_NOW=1000000 "$CC_DASH" --once 2>&1)
+assert_eq "stale: 中身の無いセッション見出しを残さない" "$(printf '%s\n' "$out" | grep -c -x 'solo')" "0"
 
 out=$(TMUX_FAIL=1 "$CC_DASH" --once 2>&1)
 assert_contains "dash: tmux サーバーが無いとき" "$out" "tmux"
@@ -288,6 +326,12 @@ menu=$(grep 'display-menu' "$TMUX_LOG")
 assert_eq "menu: 許可待ち → 返事待ち（古い順）→ 完了" \
   "$(printf '%s' "$menu" | grep -oE 'switch-client -t %[0-9]+' | grep -oE '%[0-9]+' | tr '\n' ' ')" "%1 %9 %8 %5 "
 assert_contains "menu: 返事待ちの印を付ける" "$menu" "💬 web:3 古い返事待ち"
+
+printf 'a|1|x|%%1|reply||/x|t|claude|時刻なし\na|2|x|%%2|reply|900|/x|t|claude|時刻あり\n' > "$TMUX_FIXTURE"
+reset_log
+CC_DASH_NOW=1000 "$CC_DASH" --menu >/dev/null 2>&1
+assert_eq "menu: 時刻の無い返事待ちは最古として扱わない" \
+  "$(grep 'display-menu' "$TMUX_LOG" | grep -oE 'switch-client -t %[0-9]+' | grep -oE '%[0-9]+' | tr '\n' ' ')" "%2 %1 "
 
 # 項目数の上限で返事待ちが押し出されない
 {
